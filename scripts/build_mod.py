@@ -116,8 +116,8 @@ def main() -> int:
     parser.add_argument("--work-dir", type=Path, default=Path("work"))
     parser.add_argument("--out-dir", type=Path, default=Path("out"))
     parser.add_argument("--keystore", type=Path, default=Path("work/mod.keystore"))
-    parser.add_argument("--ks-pass", default=os.environ.get("MOD_KEYSTORE_PASS", "readera_mod_pass"))
-    parser.add_argument("--key-alias", default=os.environ.get("MOD_KEY_ALIAS", "readera_mod"))
+    parser.add_argument("--ks-pass", default=os.environ.get("MOD_KEYSTORE_PASS") or "readera_mod_pass")
+    parser.add_argument("--key-alias", default=os.environ.get("MOD_KEY_ALIAS") or "readera_mod")
     parser.add_argument("--github-env", type=Path, help="Optional path to $GITHUB_ENV file")
     args = parser.parse_args()
 
