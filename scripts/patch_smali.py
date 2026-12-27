@@ -27,18 +27,25 @@ REQUIRED_STRINGS = (
 )
 
 
-def extract_string_resource_ids(base_apk: Path) -> dict[str, str]:
-    """Resolve obfuscated string resource IDs from resources.arsc via aapt."""
+def extract_string_resource_ids(base_apk: Path) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Resolve obfuscated string resource IDs (including reference aliases) via aapt.
+
+    Returns (canonical_ids, alias_ids_by_value):
+      - canonical_ids[val]: direct string resource ID for `val`
+      - alias_ids_by_value[val]: all resource IDs (direct + references) resolving to `val`
+    """
     proc = subprocess.run(
         ["aapt", "dump", "--values", "resources", str(base_apk)],
         capture_output=True,
         encoding="utf-8", errors="replace",
         check=True,
     )
-    found: dict[str, str] = {}
+    direct_by_id: dict[str, str] = {}
+    ref_by_id: dict[str, str] = {}
     current_res_id: str | None = None
     res_re = re.compile(r"resource\s+(0x[0-9a-fA-F]{8})\s+[^:]+:string/")
     val_re = re.compile(r'\(string(?:8|16)\)\s+"([^"]*)"')
+    ref_re = re.compile(r"\(reference\)\s+(0x[0-9a-fA-F]{8})")
 
     for line in proc.stdout.splitlines():
         m_res = res_re.search(line)
@@ -48,17 +55,46 @@ def extract_string_resource_ids(base_apk: Path) -> dict[str, str]:
         if current_res_id:
             m_val = val_re.search(line)
             if m_val:
-                val = m_val.group(1)
-                if val in REQUIRED_STRINGS and val not in found:
-                    found[val] = current_res_id
+                direct_by_id.setdefault(current_res_id, m_val.group(1))
+                current_res_id = None
+                continue
+            m_ref = ref_re.search(line)
+            if m_ref:
+                ref_by_id.setdefault(current_res_id, m_ref.group(1).lower())
                 current_res_id = None
 
-    missing = [s for s in REQUIRED_STRINGS if s not in found]
+    def resolve(res_id: str) -> str | None:
+        seen: set[str] = set()
+        cur = res_id
+        while cur not in seen:
+            seen.add(cur)
+            if cur in direct_by_id:
+                return direct_by_id[cur]
+            if cur in ref_by_id:
+                cur = ref_by_id[cur]
+                continue
+            return None
+        return None
+
+    canonical: dict[str, str] = {}
+    aliases: dict[str, set[str]] = {s: set() for s in REQUIRED_STRINGS}
+
+    for res_id, val in direct_by_id.items():
+        if val in REQUIRED_STRINGS:
+            canonical.setdefault(val, res_id)
+            aliases[val].add(res_id)
+
+    for res_id in ref_by_id:
+        val = resolve(res_id)
+        if val in REQUIRED_STRINGS:
+            aliases[val].add(res_id)
+
+    missing = [s for s in REQUIRED_STRINGS if s not in canonical]
     if missing:
         raise RuntimeError(
             f"Could not resolve required string resource IDs in {base_apk}: {missing}"
         )
-    return found
+    return canonical, aliases
 
 
 def find_orientation_enum(smali_root: Path) -> tuple[Path, str]:
@@ -81,25 +117,31 @@ def find_orientation_enum(smali_root: Path) -> tuple[Path, str]:
 def patch_orientation_default(
     smali_root: Path,
     res_ids: dict[str, str],
+    aliases: dict[str, set[str]],
     enum_desc: str,
-) -> tuple[Path, str]:
+) -> tuple[Path, str, str]:
     """Patch pref_screen_orientation default from unspecified -> full_sensor.
 
-    Returns (patched_file_path, status) where status is 'patched' or 'already_patched'.
+    Returns (patched_file_path, status, matched_id) where status is 'patched' or 'already_patched'.
     """
-    key_id = res_ids["pref_screen_orientation"]
-    unspec_id = res_ids["unspecified"]
+    key_ids = sorted(aliases["pref_screen_orientation"])
+    unspec_ids = sorted(aliases["unspecified"])
+    sensor_ids = sorted(aliases["full_sensor"])
     sensor_id = res_ids["full_sensor"]
 
-    key_pattern = re.compile(rf"^\s*const\s+(v\d+),\s*{re.escape(key_id)}\s*$")
-    unspec_pattern = re.compile(rf"^(\s*const\s+v\d+,\s*){re.escape(unspec_id)}(\s*)$")
-    sensor_pattern = re.compile(rf"^\s*const\s+v\d+,\s*{re.escape(sensor_id)}\s*$")
+    key_alt = "|".join(re.escape(x) for x in key_ids)
+    unspec_alt = "|".join(re.escape(x) for x in unspec_ids)
+    sensor_alt = "|".join(re.escape(x) for x in sensor_ids)
+
+    key_pattern = re.compile(rf"^\s*const\s+(v\d+),\s*(?:{key_alt})\s*$")
+    unspec_pattern = re.compile(rf"^(\s*const\s+v\d+,\s*)({unspec_alt})(\s*)$")
+    sensor_pattern = re.compile(rf"^\s*const\s+v\d+,\s*({sensor_alt})\s*$")
     enum_pattern = re.compile(rf"const-class\s+v\d+,\s*{re.escape(enum_desc)}(?=\s|$)")
 
     candidates: list[tuple[Path, int, list[str]]] = []
     for smali_file in sorted(smali_root.glob("smali*/**/*.smali")):
         text = smali_file.read_text(encoding="utf-8", errors="ignore")
-        if key_id not in text or enum_desc not in text:
+        if enum_desc not in text or not any(kid in text for kid in key_ids):
             continue
         lines = text.splitlines(keepends=True)
         for idx, line in enumerate(lines):
@@ -120,16 +162,18 @@ def patch_orientation_default(
     for i in range(start_idx + 1, window_end):
         m_unspec = unspec_pattern.match(lines[i])
         if m_unspec:
-            lines[i] = f"{m_unspec.group(1)}{sensor_id}{m_unspec.group(2)}\n"
+            matched_id = m_unspec.group(2)
+            lines[i] = f"{m_unspec.group(1)}{sensor_id}{m_unspec.group(3)}\n"
             target_file.write_text("".join(lines), encoding="utf-8")
-            return target_file, "patched"
-        if sensor_pattern.match(lines[i]):
-            return target_file, "already_patched"
+            return target_file, "patched", matched_id
+        m_sensor = sensor_pattern.match(lines[i])
+        if m_sensor:
+            return target_file, "already_patched", m_sensor.group(1)
 
     snippet = "".join(lines[start_idx:window_end])
     raise RuntimeError(
         f"Found pref_screen_orientation in {target_file} at line {start_idx + 1}, "
-        f"but could not find default constant {unspec_id} or {sensor_id}:\n{snippet}"
+        f"but could not find default constant in {unspec_ids} or {sensor_ids}:\n{snippet}"
     )
 
 
@@ -151,24 +195,26 @@ def main() -> int:
     parser.add_argument("--smali-dir", type=Path, required=True, help="Path to apktool-decoded directory")
     args = parser.parse_args()
 
-    res_ids = extract_string_resource_ids(args.base_apk)
+    res_ids, aliases = extract_string_resource_ids(args.base_apk)
     print("[patch] Resolved string resource IDs:")
     for k, v in res_ids.items():
-        print(f"        {k} = {v}")
+        extra = sorted(aliases[k] - {v})
+        extra_str = f" (aliases: {', '.join(extra)})" if extra else ""
+        print(f"        {k} = {v}{extra_str}")
 
     enum_file, enum_desc = find_orientation_enum(args.smali_dir)
     print(f"[patch] Found orientation enum: {enum_desc} ({enum_file.relative_to(args.smali_dir)})")
 
-    patched_file, status = patch_orientation_default(args.smali_dir, res_ids, enum_desc)
+    patched_file, status, matched_id = patch_orientation_default(args.smali_dir, res_ids, aliases, enum_desc)
     rel_patched = patched_file.relative_to(args.smali_dir)
     if status == "patched":
         print(
             f"[patch] Patched {rel_patched}: default pref_screen_orientation "
-            f"{res_ids['unspecified']} (unspecified) -> {res_ids['full_sensor']} (full_sensor)"
+            f"{matched_id} (unspecified) -> {res_ids['full_sensor']} (full_sensor)"
         )
     else:
         print(
-            f"[patch] {rel_patched} already uses {res_ids['full_sensor']} (full_sensor) as default"
+            f"[patch] {rel_patched} already uses {matched_id} (full_sensor) as default"
         )
 
     wiring = verify_orientation_wiring(args.smali_dir, enum_desc)
