@@ -32,7 +32,7 @@ def extract_string_resource_ids(base_apk: Path) -> dict[str, str]:
     proc = subprocess.run(
         ["aapt", "dump", "--values", "resources", str(base_apk)],
         capture_output=True,
-        text=True,
+        encoding="utf-8", errors="replace",
         check=True,
     )
     found: dict[str, str] = {}

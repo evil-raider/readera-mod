@@ -41,7 +41,7 @@ def parse_apk_metadata(base_apk: Path) -> dict[str, str]:
     proc = subprocess.run(
         ["aapt", "dump", "badging", str(base_apk)],
         capture_output=True,
-        text=True,
+        encoding="utf-8", errors="replace",
         check=True,
     )
     out = proc.stdout
@@ -164,6 +164,8 @@ def main() -> int:
 
     meta = parse_apk_metadata(base_apk)
     print(f"[meta] {meta}")
+    if meta["package_name"] != "org.readera":
+        sys.exit(f"ERROR: в orig/ лежит {meta['package_name']} ({meta['app_name']}), а не org.readera (ReadEra)")
 
     # 1. Decode DEX only (-r keeps resources.arsc and AndroidManifest.xml untouched)
     run(["apktool", "d", "-r", "-f", str(base_apk), "-o", str(smali_dir)])
